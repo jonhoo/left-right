@@ -292,6 +292,7 @@ where
                         // how eagerly should we retry?
                         if iter != 20 {
                             iter += 1;
+                            std::hint::spin_loop();
                         } else {
                             thread::yield_now();
                         }
