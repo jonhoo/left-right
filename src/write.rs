@@ -1,15 +1,64 @@
 use crate::read::ReadHandle;
-use crate::sync::{fence, Arc, AtomicUsize, MutexGuard, Ordering};
+use crate::sync::{fence, Arc, AtomicUsize, Ordering};
 use crate::Absorb;
 use crossbeam_utils::CachePadded;
-use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::ops::DerefMut;
 use std::ptr::NonNull;
-use std::{fmt, thread};
+use std::{fmt, mem, thread};
 
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
+
+#[derive(Debug)]
+struct Oplog<O> {
+    /// Operations already applied to `r_handle` via `absorb_first`, awaiting `absorb_second` on
+    /// `w_handle`.
+    applied: Vec<O>,
+    /// Operations appended since the last publish and not yet applied to either copy.
+    pending: Vec<O>,
+}
+
+impl<O> Oplog<O> {
+    fn new() -> Self {
+        Self {
+            applied: Vec::new(),
+            pending: Vec::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.applied.is_empty() && self.pending.is_empty()
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn push(&mut self, op: O) {
+        self.pending.push(op);
+    }
+
+    fn extend<I: IntoIterator<Item = O>>(&mut self, ops: I) {
+        self.pending.extend(ops);
+    }
+
+    fn replay<T: Absorb<O>>(&mut self, w_handle: &mut T, r_handle: &T) {
+        // `w_handle` has not seen any operations in `applied` or `pending`, while `r_handle` has
+        // already absorbed `applied`. Drain `applied` with `absorb_second`, then apply `pending`
+        // with `absorb_first` and swap the two buffers so `pending` becomes the next cycle's
+        // `applied` while retaining both allocations.
+        if !self.applied.is_empty() {
+            for op in self.applied.drain(..) {
+                T::absorb_second(w_handle, op, r_handle);
+            }
+        }
+        for op in self.pending.iter_mut() {
+            T::absorb_first(w_handle, op, r_handle);
+        }
+        mem::swap(&mut self.applied, &mut self.pending);
+    }
+}
 
 /// A writer handle to a left-right guarded data structure.
 ///
@@ -29,10 +78,10 @@ where
 {
     epochs: crate::Epochs,
     w_handle: NonNull<T>,
-    oplog: VecDeque<O>,
-    swap_index: usize,
+    oplog: Oplog<O>,
     r_handle: ReadHandle<T>,
-    last_epochs: Vec<usize>,
+    /// `(slab_index, odd_epoch)` pairs for readers that were active right after the last swap.
+    pending_epochs: Vec<(usize, usize)>,
     #[cfg(test)]
     refreshes: usize,
     #[cfg(test)]
@@ -67,7 +116,6 @@ where
             .field("epochs", &self.epochs)
             .field("w_handle", &self.w_handle)
             .field("oplog", &self.oplog)
-            .field("swap_index", &self.swap_index)
             .field("r_handle", &self.r_handle)
             .field("first", &self.first)
             .field("second", &self.second)
@@ -172,23 +220,24 @@ where
         let r_handle = self.r_handle.inner.swap(ptr::null_mut(), Ordering::Release);
 
         // now, wait for all readers to depart
-        let epochs = Arc::clone(&self.epochs);
-        let mut epochs = epochs.lock().unwrap();
+        let epochs = self.epochs.lock().unwrap();
 
         // ensure that the subsequent epoch reads aren't re-ordered to before the swap
         fence(Ordering::SeqCst);
 
-        // refresh `last_epochs` with a snapshot taken *after* the NULL swap above, otherwise we
+        // refresh `pending_epochs` with a snapshot taken *after* the NULL swap above, otherwise we
         // would only be waiting for the readers to have observed _some_ swap since the last
         // publish, but not necessarily _our_ NULL swap. in particular, they may simply have
         // observed the swap at the last publish.
-        self.last_epochs.resize(epochs.capacity(), 0);
-        for (ri, epoch) in epochs.iter() {
-            self.last_epochs[ri] = epoch.load(Ordering::Acquire);
-        }
+        Self::snapshot_active_epochs(&mut self.pending_epochs, &epochs);
 
         // and now do the actual blocking loop until every reader has moved on
-        self.wait(&mut epochs);
+        Self::wait_epochs(
+            &mut self.pending_epochs,
+            &epochs,
+            #[cfg(test)]
+            &self.is_waiting,
+        );
 
         // all readers have now observed the NULL, so we own both handles.
         // all operations have been applied to both w_handle and r_handle.
@@ -232,10 +281,9 @@ where
             epochs,
             // safety: Box<T> is not null and covariant.
             w_handle: unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(w_handle))) },
-            oplog: VecDeque::new(),
-            swap_index: 0,
+            oplog: Oplog::new(),
             r_handle,
-            last_epochs: Vec::new(),
+            pending_epochs: Vec::new(),
             #[cfg(test)]
             is_waiting: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -246,48 +294,49 @@ where
         }
     }
 
-    fn wait(&mut self, epochs: &mut MutexGuard<'_, slab::Slab<Arc<CachePadded<AtomicUsize>>>>) {
+    fn snapshot_active_epochs(
+        pending_epochs: &mut Vec<(usize, usize)>,
+        epochs: &slab::Slab<Arc<CachePadded<AtomicUsize>>>,
+    ) {
+        pending_epochs.clear();
+        for (ri, epoch) in epochs.iter() {
+            let e = epoch.load(Ordering::Acquire);
+            // If the reader's epoch was even after the swap, then it either does not hold the
+            // pointer or must have read the pointer strictly after the swap. Only odd epochs may
+            // still be referencing the old copy (what is now `w_handle`).
+            //
+            // Note that this holds even with wrap-around since `usize::MAX` is odd and
+            // `usize::MAX.wrapping_add(1) == 0` is even.
+            if e % 2 != 0 {
+                pending_epochs.push((ri, e));
+            }
+        }
+    }
+
+    fn wait_epochs(
+        pending_epochs: &mut Vec<(usize, usize)>,
+        epochs: &slab::Slab<Arc<CachePadded<AtomicUsize>>>,
+        #[cfg(test)] is_waiting: &AtomicBool,
+    ) {
         let mut iter = 0;
         let mut starti = 0;
 
         #[cfg(test)]
         {
-            self.is_waiting.store(true, Ordering::Relaxed);
+            is_waiting.store(true, Ordering::Relaxed);
         }
-        // we're over-estimating here, but slab doesn't expose its max index
-        // note that the defaulted value here is even, so new readers since the last publish won't
-        // be waited for. however, since they were created after the swap anyway, they must have
-        // observed that swap, and so we don't need to wait for them.
-        self.last_epochs.resize(epochs.capacity(), 0);
-        'retry: loop {
-            // read all and see if all have changed (which is likely)
-            for (ii, (ri, epoch)) in epochs.iter().enumerate().skip(starti) {
-                // if the reader's epoch was even last we read it (which was _after_ the swap),
-                // then they either do not have the pointer, or must have read the pointer strictly
-                // after the swap. in either case, they cannot be using the old pointer value (what
-                // is now w_handle).
-                //
-                // note that this holds even with wrap-around since std::u{N}::MAX == 2 ^ N - 1,
-                // which is odd, and std::u{N}::MAX + 1 == 0 is even.
-                //
-                // note also that `ri` _may_ have been re-used since we last read into last_epochs.
-                // this is okay though, as a change still implies that the new reader must have
-                // arrived _after_ we did the atomic swap, and thus must also have seen the new
-                // pointer.
-                if self.last_epochs[ri] % 2 == 0 {
-                    continue;
-                }
-
+        while starti < pending_epochs.len() {
+            let (ri, last_epoch) = pending_epochs[starti];
+            // If `ri` was removed from the slab, its `ReadHandle` was dropped, which requires all
+            // `ReadGuard`s to have already been dropped (exiting the old copy).
+            //
+            // Note also that `ri` _may_ have been re-used since we recorded it. This is okay: a
+            // different epoch means the old reader departed, and an identical odd epoch just means
+            // we conservatively wait for the new reader to finish its read.
+            if let Some(epoch) = epochs.get(ri) {
                 let now = epoch.load(Ordering::Acquire);
-                if now != self.last_epochs[ri] {
-                    // reader must have seen the last swap, since they have done at least one
-                    // operation since we last looked at their epoch, which _must_ mean that they
-                    // are no longer using the old pointer value.
-                } else {
-                    // reader may not have seen swap
-                    // continue from this reader's epoch
-                    starti = ii;
-
+                if now == last_epoch {
+                    // reader may not have seen swap; retry from this reader
                     if !cfg!(loom) {
                         // how eagerly should we retry?
                         if iter != 20 {
@@ -300,15 +349,21 @@ where
                     #[cfg(loom)]
                     loom::thread::yield_now();
 
-                    continue 'retry;
+                    continue;
                 }
             }
-            break;
+            starti += 1;
         }
+        pending_epochs.clear();
         #[cfg(test)]
         {
-            self.is_waiting.store(false, Ordering::Relaxed);
+            is_waiting.store(false, Ordering::Relaxed);
         }
+    }
+
+    #[cfg(test)]
+    fn wait(&mut self, epochs: &slab::Slab<Arc<CachePadded<AtomicUsize>>>) {
+        Self::wait_epochs(&mut self.pending_epochs, epochs, &self.is_waiting);
     }
 
     /// Try to publish once without waiting.
@@ -323,29 +378,38 @@ where
     ///
     /// Returns `true` if a publish occurred, `false` otherwise.
     pub fn try_publish(&mut self) -> bool {
-        let epochs = Arc::clone(&self.epochs);
-        let mut epochs = epochs.lock().unwrap();
+        {
+            let epochs = self.epochs.lock().unwrap();
 
-        // This wait loop is exactly like the one in wait, except that if we find a reader that
-        // has not observed the latest swap, we return rather than spin-and-retry.
-        self.last_epochs.resize(epochs.capacity(), 0);
-        for (ri, epoch) in epochs.iter() {
-            if self.last_epochs[ri] % 2 == 0 {
-                continue;
+            // Check only readers that were active at the previous swap, popping any that have
+            // already departed so repeated `try_publish` calls do not re-check them.
+            while let Some(&(ri, last_epoch)) = self.pending_epochs.last() {
+                if let Some(epoch) = epochs.get(ri) {
+                    if epoch.load(Ordering::Acquire) == last_epoch {
+                        return false;
+                    }
+                }
+                self.pending_epochs.pop();
             }
-
-            let now = epoch.load(Ordering::Acquire);
-            if now != self.last_epochs[ri] {
-                continue;
-            } else {
-                return false;
+            #[cfg(test)]
+            {
+                self.is_waiting.store(false, Ordering::Relaxed);
             }
+            Self::update_and_swap_inner(
+                &mut self.w_handle,
+                &mut self.oplog,
+                &self.r_handle,
+                &mut self.pending_epochs,
+                &mut self.first,
+                &mut self.second,
+                &epochs,
+            );
         }
+
         #[cfg(test)]
         {
-            self.is_waiting.store(false, Ordering::Relaxed);
+            self.refreshes += 1;
         }
-        self.update_and_swap(&mut epochs);
 
         true
     }
@@ -364,64 +428,68 @@ where
         // NOTE: it is safe for us to hold the lock for the entire duration of the swap. we will
         // only block on pre-existing readers, and they are never waiting to push onto epochs
         // unless they have finished reading.
-        let epochs = Arc::clone(&self.epochs);
-        let mut epochs = epochs.lock().unwrap();
-        // on first publish, no readers are in the write_handle, so no need to wait.
-        if !self.first {
-            self.wait(&mut epochs);
+        {
+            let epochs = self.epochs.lock().unwrap();
+            // on first publish, no readers are in the write_handle, so no need to wait.
+            if !self.first {
+                Self::wait_epochs(
+                    &mut self.pending_epochs,
+                    &epochs,
+                    #[cfg(test)]
+                    &self.is_waiting,
+                );
+            }
+
+            Self::update_and_swap_inner(
+                &mut self.w_handle,
+                &mut self.oplog,
+                &self.r_handle,
+                &mut self.pending_epochs,
+                &mut self.first,
+                &mut self.second,
+                &epochs,
+            );
         }
 
-        self.update_and_swap(&mut epochs)
+        #[cfg(test)]
+        {
+            self.refreshes += 1;
+        }
+
+        self
     }
 
     /// Brings `w_handle` up to date with the oplog, then swaps `r_handle` and `w_handle`.
     ///
     /// This method must only be called when all readers have exited `w_handle` (e.g., after
-    /// `wait`).
-    fn update_and_swap(
-        &mut self,
-        epochs: &mut MutexGuard<'_, slab::Slab<Arc<CachePadded<AtomicUsize>>>>,
-    ) -> &mut Self {
-        if !self.first {
+    /// `wait_epochs`).
+    fn update_and_swap_inner(
+        w_handle_ptr: &mut NonNull<T>,
+        oplog: &mut Oplog<O>,
+        r_handle: &ReadHandle<T>,
+        pending_epochs: &mut Vec<(usize, usize)>,
+        first: &mut bool,
+        second: &mut bool,
+        epochs: &slab::Slab<Arc<CachePadded<AtomicUsize>>>,
+    ) {
+        if !*first {
             // all the readers have left!
             // safety: we haven't freed the Box, and no readers are accessing the w_handle
-            let w_handle = unsafe { self.w_handle.as_mut() };
+            let w_handle = unsafe { w_handle_ptr.as_mut() };
 
             // safety: we will not swap while we hold this reference
-            let r_handle = unsafe {
-                self.r_handle
-                    .inner
-                    .load(Ordering::Acquire)
-                    .as_ref()
-                    .unwrap()
-            };
+            let r_handle = unsafe { r_handle.inner.load(Ordering::Acquire).as_ref().unwrap() };
 
-            if self.second {
+            if *second {
                 Absorb::sync_with(w_handle, r_handle);
-                self.second = false
+                *second = false
             }
 
-            // the w_handle copy has not seen any of the writes in the oplog
-            // the r_handle copy has not seen any of the writes following swap_index
-            if self.swap_index != 0 {
-                // we can drain out the operations that only the w_handle copy needs
-                //
-                // NOTE: the if above is because drain(0..0) would remove 0
-                for op in self.oplog.drain(0..self.swap_index) {
-                    T::absorb_second(w_handle, op, r_handle);
-                }
-            }
-            // we cannot give owned operations to absorb_first
-            // since they'll also be needed by the r_handle copy
-            for op in self.oplog.iter_mut() {
-                T::absorb_first(w_handle, op, r_handle);
-            }
-            // the w_handle copy is about to become the r_handle, and can ignore the oplog
-            self.swap_index = self.oplog.len();
+            oplog.replay(w_handle, r_handle);
 
         // w_handle (the old r_handle) is now fully up to date!
         } else {
-            self.first = false
+            *first = false
         }
 
         // at this point, we have exclusive access to w_handle, and it is up-to-date with all
@@ -433,29 +501,18 @@ where
         // w_handle.
 
         // swap in our w_handle, and get r_handle in return
-        let r_handle = self
-            .r_handle
+        let old_r_handle = r_handle
             .inner
-            .swap(self.w_handle.as_ptr(), Ordering::Release);
+            .swap(w_handle_ptr.as_ptr(), Ordering::Release);
 
-        // NOTE: at this point, there are likely still readers using r_handle.
-        // safety: r_handle was also created from a Box, so it is not null and is covariant.
-        self.w_handle = unsafe { NonNull::new_unchecked(r_handle) };
+        // NOTE: at this point, there are likely still readers using old_r_handle.
+        // safety: old_r_handle was also created from a Box, so it is not null and is covariant.
+        *w_handle_ptr = unsafe { NonNull::new_unchecked(old_r_handle) };
 
         // ensure that the subsequent epoch reads aren't re-ordered to before the swap
         fence(Ordering::SeqCst);
 
-        self.last_epochs.resize(epochs.capacity(), 0);
-        for (ri, epoch) in epochs.iter() {
-            self.last_epochs[ri] = epoch.load(Ordering::Acquire);
-        }
-
-        #[cfg(test)]
-        {
-            self.refreshes += 1;
-        }
-
-        self
+        Self::snapshot_active_epochs(pending_epochs, epochs);
     }
 
     /// Publish as necessary to ensure that all operations are visible to readers.
@@ -473,14 +530,29 @@ where
     pub fn has_pending_operations(&self) -> bool {
         // NOTE: we don't use self.oplog.is_empty() here because it's not really that important if
         // there are operations that have not yet been applied to the _write_ handle.
-        self.swap_index < self.oplog.len()
+        self.oplog.has_pending()
     }
 
     /// Append the given operation to the operational log.
     ///
     /// Its effects will not be exposed to readers until you call [`publish`](Self::publish).
     pub fn append(&mut self, op: O) -> &mut Self {
-        self.extend(std::iter::once(op));
+        if self.first {
+            // safety: we know there are no outstanding w_handle readers since we have not
+            // published yet, and holding `&mut self` guarantees `r_handle.inner` will not be
+            // swapped or dropped while this reference is live.
+            let w_inner = unsafe { self.w_handle.as_mut() };
+            let r_handle = unsafe {
+                self.r_handle
+                    .inner
+                    .load(Ordering::Acquire)
+                    .as_ref()
+                    .unwrap()
+            };
+            Absorb::absorb_second(w_inner, op, r_handle);
+        } else {
+            self.oplog.push(op);
+        }
         self
     }
 
@@ -537,14 +609,21 @@ where
     {
         if self.first {
             // Safety: we know there are no outstanding w_handle readers, since we haven't
-            // refreshed ever before, so we can modify it directly!
+            // refreshed ever before, so we can modify it directly! Holding `&mut self` also
+            // guarantees `r_handle.inner` will not be swapped or dropped during this call.
             let mut w_inner = self.raw_write_handle();
             let w_inner = unsafe { w_inner.as_mut() };
-            let r_handle = self.enter().expect("map has not yet been destroyed");
+            let r_handle = unsafe {
+                self.r_handle
+                    .inner
+                    .load(Ordering::Acquire)
+                    .as_ref()
+                    .unwrap()
+            };
             // Because we are operating directly on the map, and nothing is aliased, we do want
             // to perform drops, so we invoke absorb_second.
             for op in ops {
-                Absorb::absorb_second(w_inner, op, &*r_handle);
+                Absorb::absorb_second(w_inner, op, r_handle);
             }
         } else {
             self.oplog.extend(ops);
@@ -640,13 +719,13 @@ mod tests {
         let (mut w, _r) = crate::new::<i32, _>();
         assert_eq!(w.first, true);
         w.append(CounterAddOp(1));
-        assert_eq!(w.oplog.len(), 0);
+        assert_eq!(w.oplog.pending.len(), 0);
         assert_eq!(w.first, true);
         w.publish();
         assert_eq!(w.first, false);
         w.append(CounterAddOp(2));
         w.append(CounterAddOp(3));
-        assert_eq!(w.oplog.len(), 2);
+        assert_eq!(w.oplog.pending.len(), 2);
     }
 
     #[test]
@@ -699,15 +778,15 @@ mod tests {
 
         // Case 1: If epoch is set to default.
         let test_epochs: crate::Epochs = Default::default();
-        let mut test_epochs = test_epochs.lock().unwrap();
+        let test_epochs = test_epochs.lock().unwrap();
         // since there is no epoch to waiting for, wait function will return immediately.
-        w.wait(&mut test_epochs);
+        w.wait(&test_epochs);
 
         // Case 2: If one of the reader is still reading(epoch is odd and count is same as in last_epoch)
         // and wait has been called.
         let held_epoch = Arc::new(CachePadded::new(AtomicUsize::new(1)));
 
-        w.last_epochs = vec![2, 2, 1];
+        w.pending_epochs = vec![(2, 1)];
         let mut epochs_slab = Slab::new();
         epochs_slab.insert(Arc::new(CachePadded::new(AtomicUsize::new(2))));
         epochs_slab.insert(Arc::new(CachePadded::new(AtomicUsize::new(2))));
@@ -725,8 +804,8 @@ mod tests {
         let test_epochs = Arc::new(Mutex::new(epochs_slab));
         let wait_handle = thread::spawn(move || {
             barrier2.wait();
-            let mut test_epochs = test_epochs.lock().unwrap();
-            w.wait(&mut test_epochs);
+            let test_epochs = test_epochs.lock().unwrap();
+            w.wait(&test_epochs);
         });
 
         barrier.wait();
@@ -753,7 +832,7 @@ mod tests {
         // pin the epoch
         let _count = r.enter();
         // refresh would hang here
-        assert_eq!(w.oplog.iter().skip(w.swap_index).count(), 0);
+        assert_eq!(w.oplog.pending.len(), 0);
         assert!(!w.has_pending_operations());
     }
 
@@ -793,20 +872,124 @@ mod tests {
         // Case 1: A reader has not advanced (odd and unchanged) -> returns false
         let mut epochs_slab = Slab::new();
         let idx = epochs_slab.insert(Arc::new(CachePadded::new(AtomicUsize::new(1)))); // odd epoch, "in read"
-                                                                                       // Ensure last_epochs sees this reader as odd and unchanged
-        w.last_epochs = vec![0; epochs_slab.capacity()];
-        w.last_epochs[idx] = 1;
+        w.pending_epochs = vec![(idx, 1)];
         w.epochs = Arc::new(Mutex::new(epochs_slab));
         assert_eq!(w.try_publish(), false);
 
         // Case 2: All readers have advanced since last swap -> returns true and publishes
         let mut epochs_slab_ok = Slab::new();
         let idx_ok = epochs_slab_ok.insert(Arc::new(CachePadded::new(AtomicUsize::new(2)))); // advanced
-        w.last_epochs = vec![0; epochs_slab_ok.capacity()];
-        w.last_epochs[idx_ok] = 1; // previously odd
+        w.pending_epochs = vec![(idx_ok, 1)]; // previously odd
         w.epochs = Arc::new(Mutex::new(epochs_slab_ok));
         let before = w.refreshes;
         assert_eq!(w.try_publish(), true);
         assert_eq!(w.refreshes, before + 1);
+    }
+
+    #[test]
+    fn try_publish_prunes_advanced_and_dropped_readers() {
+        let (mut w, r1) = crate::new::<i32, _>();
+        let r2 = r1.clone();
+        let r3 = r1.clone();
+
+        w.append(CounterAddOp(1));
+        w.publish();
+
+        // Hold guards across a publish so all three readers are recorded in `pending_epochs`.
+        let g1 = r1.enter().unwrap();
+        let g2 = r2.enter().unwrap();
+        let g3 = r3.enter().unwrap();
+        w.append(CounterAddOp(2));
+        w.publish();
+        assert_eq!(w.pending_epochs.len(), 3);
+
+        // Drop `r3`'s guard and handle (vacating its slab slot) and `r2`'s guard (advancing its
+        // epoch), while keeping `g1` active.
+        drop(g3);
+        drop(r3);
+        drop(g2);
+
+        // `try_publish` must still return false because `g1` is active, and should prune `r3`
+        // and `r2` from `pending_epochs`.
+        assert!(!w.try_publish());
+        assert_eq!(w.pending_epochs.len(), 1);
+
+        // Dropping `g1` allows `try_publish` to succeed.
+        drop(g1);
+        assert!(w.try_publish());
+        assert_eq!(*r1.enter().unwrap(), 3);
+        assert_eq!(*r2.enter().unwrap(), 3);
+        assert_eq!(*w.take(), 3);
+    }
+
+    #[test]
+    fn wait_skips_dropped_reader_and_advances_across_multiple_pending() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let (mut w, _r) = crate::new::<i32, _>();
+        let held_a = Arc::new(CachePadded::new(AtomicUsize::new(1)));
+        let held_b = Arc::new(CachePadded::new(AtomicUsize::new(3)));
+
+        let mut epochs_slab = Slab::new();
+        let idx_a = epochs_slab.insert(Arc::clone(&held_a));
+        let idx_removed = epochs_slab.insert(Arc::new(CachePadded::new(AtomicUsize::new(5))));
+        let idx_b = epochs_slab.insert(Arc::clone(&held_b));
+        epochs_slab.remove(idx_removed);
+
+        w.pending_epochs = vec![(idx_a, 1), (idx_removed, 5), (idx_b, 3)];
+
+        let barrier = Arc::new(Barrier::new(2));
+        let is_waiting = Arc::clone(&w.is_waiting);
+        let barrier2 = Arc::clone(&barrier);
+        let test_epochs = Arc::new(Mutex::new(epochs_slab));
+        let wait_handle = thread::spawn(move || {
+            barrier2.wait();
+            let guard = test_epochs.lock().unwrap();
+            w.wait(&guard);
+            assert!(w.pending_epochs.is_empty());
+        });
+
+        barrier.wait();
+        while !is_waiting.load(Ordering::Relaxed) {
+            thread::yield_now();
+        }
+
+        // Advance both held epochs in reverse order to exercise waiting on the first entry and
+        // then advancing past the removed entry to the second entry.
+        held_b.fetch_add(1, Ordering::SeqCst);
+        held_a.fetch_add(1, Ordering::SeqCst);
+        wait_handle.join().unwrap();
+    }
+
+    #[test]
+    fn initial_append_extend_and_oplog_multi_cycle_replay() {
+        let (mut w, r) = crate::new::<i32, _>();
+        // Direct write path (`self.first == true`) for both `append` and `extend`.
+        w.append(CounterAddOp(10));
+        w.extend([CounterAddOp(20), CounterAddOp(30)]);
+        assert_eq!(*r.enter().unwrap(), 0);
+        w.publish();
+        assert_eq!(*r.enter().unwrap(), 60);
+
+        // Steady-state single `append`, batch `extend`, `has_pending_operations`, `flush`, and
+        // empty publish cycles exercising `Oplog::replay` and buffer swap.
+        assert!(!w.has_pending_operations());
+        w.append(CounterAddOp(5));
+        assert!(w.has_pending_operations());
+        w.publish();
+        assert!(!w.has_pending_operations());
+        assert_eq!(*r.enter().unwrap(), 65);
+
+        w.extend([CounterAddOp(1), CounterAddOp(2), CounterAddOp(3)]);
+        assert!(w.has_pending_operations());
+        w.flush();
+        assert!(!w.has_pending_operations());
+        assert_eq!(*r.enter().unwrap(), 71);
+
+        // Empty publish should still replay `applied` onto the stale copy cleanly.
+        w.publish();
+        assert_eq!(*r.enter().unwrap(), 71);
+        assert_eq!(*w.take(), 71);
     }
 }
